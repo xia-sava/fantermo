@@ -118,7 +118,12 @@ fn main() {
     let loaded = config_file::load(config_path.as_deref());
     let state_path = window_state::path();
     let state = window_state::load(state_path.as_deref());
-    match window::run(options, config_path, loaded, state_path, state) {
+    let result = window::run(options, config_path, loaded, state_path, state);
+    // 制御の口が開いたあとでプロセスが自分で終わる道は、すべてここを通る（ウィンドウが閉じるとメッセージループが
+    // 終わって戻る）。制御の口が渡した答えを接続に書き終えてから終わる。
+    #[cfg(feature = "e2e")]
+    e2e_server::wait_for_unwritten_replies();
+    match result {
         Ok(code) => {
             conpty::wait_for_closing_consoles();
             std::process::exit(code as i32)

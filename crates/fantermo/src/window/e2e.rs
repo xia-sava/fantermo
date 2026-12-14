@@ -135,7 +135,7 @@ pub(super) fn on_wake(hwnd: HWND, with_app: &WithApp) {
 fn run(hwnd: HWND, Pending { request, reply }: Pending, with_app: &WithApp) {
     release_kept_modifiers(hwnd);
     let answer = |response: Response| {
-        if reply.send(response).is_err() {
+        if !reply.send(response) {
             tracing::warn!("the e2e control stopped waiting for an answer");
         }
     };

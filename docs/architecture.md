@@ -420,6 +420,7 @@ run-hidden は利用者のセッションのウィンドウステーション（
 
 - **単体のテスト**: `./tools/dev.sh test`．各モジュールの `#[cfg(test)]` のほか，`crates/fantermo-core/tests/key_encoding.rs`（libghostty-vt のキーの符号化を固定する）と `crates/run-hidden/tests/usage.rs`．ウィンドウや描画に依存しない計算（`tab_bar`，`scroll_bar`，`window/layout.rs` の配置の関数など）は関数に分けて単体でテストします．
 - **e2e**: `./tools/dev.sh test --features e2e`．実際の fantermo を run-hidden で別デスクトップに起動し，制御の口で操作して画面の文字と絵を読みます．テストは `crates/fantermo/tests/e2e/`（話題ごとのファイルに分け，複数の話題が使う補助は `ui.rs`），土台は `crates/fantermo/tests/common/`．実行のしかた，書き方，環境変数，落とし穴は `.claude/skills/e2e-verify` にあります．
+  - 制御の口は，要求をウィンドウのスレッドで処理し，答えを接続ごとのスレッドが書きます．要求の処理でプロセスが終わることがあり（`/e2e/quit`，シェルへ送った `exit`，最後のタブを閉じる，メニューの「終了」，更新の「OK」など），答えを書き終える前に終わると，テストの側では接続が切られて失敗します（ランナーが混んでいるときだけ起きます）．そこで，ウィンドウのスレッドが渡した答えを書き終えるまでの数を `e2e_server` が数え，`main` は `window::run` から戻ったところで，それが 0 になるのを 1 秒（`UNWRITTEN_REPLIES_WAIT`）まで待ってから終わります．制御の口が開いたあとでプロセスが自分で終わる道は，ウィンドウが閉じてメッセージループが終わる道だけなので，ここですべてを通ります．feature `e2e` のないビルドには，この待ちはありません．
 - **画面の書き出し**: `FANTERMO_DUMP=<ディレクトリ>` を付けると，fantermo が `screen.txt`（画面の文字と大きさ）と `frame.png`（描いたバックバッファ）を定期的に書き出します（`dump.rs`）．Direct3D のウィンドウはウィンドウの DC から撮れないので，画面を使わずに描画を見るときに使います．
 - **ブリッジのテスト**: `./tools/bridge.sh test <cygwin|linux|all>`．`crates/fantermo-bridge/tests/protocol.rs` が，ブリッジをパイプで起動してプロトコルの単位で話します．
 - **CI**（`.github/workflows/ci.yml`）:

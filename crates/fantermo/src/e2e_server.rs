@@ -45,12 +45,17 @@
 //!
 //! クリップボードは、環境変数 `FANTERMO_E2E_CLIPBOARD_FILE` があればそのファイル（テストの `Server` は既定でこれを
 //! 渡す）、なければ OS のもの。
+//!
+//! 要求の処理でプロセスが終わることがある（`/e2e/quit`、シェルへ `exit` を送る、最後のタブを閉じるなど）。
+//! ウィンドウのスレッドが答えを渡してから、接続のスレッドが書き終えるまでにプロセスが終わると、答えが相手に届かず
+//! 接続が切られる。ウィンドウのスレッドが渡した答えは [`UNWRITTEN_REPLIES`] に数え、プロセスが終わる前に
+//! [`wait_for_unwritten_replies`] で書き終えるのを待つ。
 
 use std::{
     io::{BufRead, BufReader, ErrorKind, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread,
     time::Duration,
 };
@@ -75,6 +80,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 接続を読み書きする時間の上限。
 const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// プロセスが終わる前に、渡した答えを接続に書き終えるのを待つ上限。
+const UNWRITTEN_REPLIES_WAIT: Duration = Duration::from_secs(1);
 
 /// 受け取る本文の上限。
 const MAX_BODY_LEN: usize = 16 << 20;
@@ -363,7 +371,97 @@ impl Response {
 /// ウィンドウのスレッドが処理を待っている要求と、答えの送り先。
 pub struct Pending {
     pub request: Request,
-    pub reply: mpsc::Sender<Response>,
+    pub reply: Reply,
+}
+
+/// 答えの送り先。送った答えは、接続のスレッドが書き終えるまで数に入れる（[`Unwritten`]）。
+pub struct Reply {
+    sender: mpsc::Sender<Delivered>,
+    unwritten: &'static Unwritten,
+}
+
+impl Reply {
+    /// 答えを接続のスレッドへ送る。待っている接続がもうなければ `false`（数に入れない）。
+    pub fn send(&self, response: Response) -> bool {
+        let delivered = Delivered {
+            response,
+            mark: UnwrittenMark::new(self.unwritten),
+        };
+        // 送れなければ、返された答えと一緒に印を捨てて数を戻す。
+        self.sender.send(delivered).is_ok()
+    }
+}
+
+/// ウィンドウのスレッドが渡した答え。接続のスレッドが書き終えて捨てるまで、数に入っている。
+struct Delivered {
+    response: Response,
+    mark: UnwrittenMark,
+}
+
+/// ウィンドウのスレッドが渡したが、接続にまだ書き終えていない答えの数。
+static UNWRITTEN_REPLIES: Unwritten = Unwritten::new();
+
+/// 渡したが書き終えていない答えの数。増やすのは答えを送るウィンドウのスレッドで（[`UnwrittenMark::new`]）、減らす
+/// のは答えを捨てたとき（書き終えたか、書けなかったか、受け手がいなかったか）。
+struct Unwritten {
+    count: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Unwritten {
+    const fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn add(&self) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    }
+
+    fn remove(&self) {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        self.changed.notify_all();
+    }
+
+    /// 数が 0 になるのを `limit` まで待つ。そのときの数（書き終えていない答えの数）を返す。
+    fn wait(&self, limit: Duration) -> usize {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, _) = self
+            .changed
+            .wait_timeout_while(count, limit, |count| *count > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *count
+    }
+}
+
+/// 作ってから捨てるまで、答えを [`Unwritten`] の数に入れる。
+struct UnwrittenMark(&'static Unwritten);
+
+impl UnwrittenMark {
+    fn new(unwritten: &'static Unwritten) -> Self {
+        unwritten.add();
+        Self(unwritten)
+    }
+}
+
+impl Drop for UnwrittenMark {
+    fn drop(&mut self) {
+        self.0.remove();
+    }
+}
+
+/// ウィンドウのスレッドが接続へ渡した答えを、接続に書き終えるまで待つ。上限は [`UNWRITTEN_REPLIES_WAIT`]。
+/// プロセスが終わる前に、ウィンドウのスレッドで呼ぶ（そのスレッドが渡した答えはすべて数に入っている）。
+pub fn wait_for_unwritten_replies() {
+    let left = UNWRITTEN_REPLIES.wait(UNWRITTEN_REPLIES_WAIT);
+    if left > 0 {
+        tracing::warn!(
+            "{left} e2e control answers were not written within {UNWRITTEN_REPLIES_WAIT:?}"
+        );
+    }
 }
 
 /// ウィンドウのスレッドが持つ、制御の口の受け取り側。
@@ -460,9 +558,13 @@ fn handle_connection(
         let Some(read) = read_request(&mut reader, token)? else {
             return Ok(());
         };
-        let response = match read {
-            Ok(request) => run_on_window_thread(request, sender, wake),
-            Err(response) => response,
+        // ウィンドウのスレッドが渡した答えは、書き終えるか書けずに終わったところで捨て、数から外す。
+        let (response, _mark) = match read {
+            Ok(request) => match run_on_window_thread(request, sender, wake) {
+                Ok(Delivered { response, mark }) => (response, Some(mark)),
+                Err(response) => (response, None),
+            },
+            Err(response) => (response, None),
         };
         write_response(reader.get_mut(), &response)?;
         if response.close {
@@ -471,18 +573,23 @@ fn handle_connection(
     }
 }
 
-/// `request` をウィンドウのスレッドへ渡し、答えを待つ。
+/// `request` をウィンドウのスレッドへ渡し、答えを待つ。ウィンドウのスレッドが答えなければ、返す答えを `Err` に
+/// 入れて返す。
 fn run_on_window_thread(
     request: Request,
     sender: &mpsc::Sender<Pending>,
     wake: &dyn Fn(),
-) -> Response {
+) -> Result<Delivered, Response> {
     let (reply, answer) = mpsc::channel();
+    let reply = Reply {
+        sender: reply,
+        unwritten: &UNWRITTEN_REPLIES,
+    };
     if sender.send(Pending { request, reply }).is_err() {
-        return Response::text(STATUS_UNAVAILABLE, "the window is closed");
+        return Err(Response::text(STATUS_UNAVAILABLE, "the window is closed"));
     }
     wake();
-    answer.recv_timeout(REPLY_TIMEOUT).unwrap_or_else(|e| {
+    answer.recv_timeout(REPLY_TIMEOUT).map_err(|e| {
         Response::text(
             STATUS_UNAVAILABLE,
             format!("the window thread did not answer: {e}"),
@@ -1041,6 +1148,67 @@ mod tests {
         assert_eq!(read(), Some(Ok(Request::Input(b"ab".to_vec()))));
         assert_eq!(read(), Some(Ok(Request::State)));
         assert_eq!(read(), None);
+    }
+
+    /// 待つ上限をテストで短くした値。
+    const SHORT_WAIT: Duration = Duration::from_millis(50);
+
+    /// 書き終えるのを待つ側が、ほかのスレッドが書き終えたことで起きるまでの上限。
+    const LONG_WAIT: Duration = Duration::from_secs(10);
+
+    /// `unwritten` に数える送り先と、接続のスレッドの側の受け口。
+    fn reply_to(unwritten: &'static Unwritten) -> (Reply, mpsc::Receiver<Delivered>) {
+        let (sender, receiver) = mpsc::channel();
+        (Reply { sender, unwritten }, receiver)
+    }
+
+    #[test]
+    fn a_delivered_answer_is_unwritten_until_it_is_dropped() {
+        static UNWRITTEN: Unwritten = Unwritten::new();
+        assert_eq!(UNWRITTEN.wait(SHORT_WAIT), 0);
+        let (reply, receiver) = reply_to(&UNWRITTEN);
+        assert!(reply.send(Response::json(&serde_json::json!({}))));
+        assert_eq!(UNWRITTEN.wait(SHORT_WAIT), 1);
+        let delivered = receiver.recv().expect("the answer");
+        assert_eq!(UNWRITTEN.wait(SHORT_WAIT), 1);
+        drop(delivered);
+        assert_eq!(UNWRITTEN.wait(SHORT_WAIT), 0);
+    }
+
+    #[test]
+    fn an_answer_without_a_receiver_is_not_counted() {
+        static UNWRITTEN: Unwritten = Unwritten::new();
+        let (reply, receiver) = reply_to(&UNWRITTEN);
+        drop(receiver);
+        assert!(!reply.send(Response::json(&serde_json::json!({}))));
+        assert_eq!(UNWRITTEN.wait(SHORT_WAIT), 0);
+    }
+
+    #[test]
+    fn an_answer_left_in_a_closed_channel_is_not_counted() {
+        static UNWRITTEN: Unwritten = Unwritten::new();
+        let (reply, receiver) = reply_to(&UNWRITTEN);
+        assert!(reply.send(Response::json(&serde_json::json!({}))));
+        assert!(reply.send(Response::json(&serde_json::json!({}))));
+        assert_eq!(UNWRITTEN.wait(SHORT_WAIT), 2);
+        drop(receiver);
+        assert_eq!(UNWRITTEN.wait(SHORT_WAIT), 0);
+    }
+
+    #[test]
+    fn waiting_ends_when_another_thread_writes_the_answer() {
+        static UNWRITTEN: Unwritten = Unwritten::new();
+        let (reply, receiver) = reply_to(&UNWRITTEN);
+        assert!(reply.send(Response::json(&serde_json::json!({}))));
+        let writer = thread::spawn(move || {
+            let delivered = receiver.recv().expect("the answer");
+            thread::sleep(SHORT_WAIT);
+            drop(delivered);
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(UNWRITTEN.wait(LONG_WAIT), 0);
+        assert!(started.elapsed() < LONG_WAIT);
+        writer.join().expect("the writer thread");
     }
 
     #[test]
