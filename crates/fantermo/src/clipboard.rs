@@ -192,9 +192,16 @@ pub enum Image {
     Dib(Vec<u8>),
 }
 
-/// クリップボードの画像。`PNG` の形式があればそれを、なければ `CF_DIBV5` か `CF_DIB` を読む。どれもなければ
-/// `None`。
-pub fn image(owner: HWND) -> windows::core::Result<Option<Image>> {
+/// クリップボードの中身のバイト列を、その形式の [`Image`] にする関数。
+type MakeImage = fn(Vec<u8>) -> Image;
+
+/// クリップボードの画像。`PNG`、`CF_DIBV5`、`CF_DIB` の順に、ある形式を読んで `accept` に渡し、最初に
+/// 受け入れられたものを返す。`max_bytes` を超える中身は写さずに飛ばす。受け入れられるものがなければ `None`。
+pub fn image(
+    owner: HWND,
+    max_bytes: usize,
+    mut accept: impl FnMut(&Image) -> bool,
+) -> windows::core::Result<Option<Image>> {
     // e2e テストの代わりのファイルは文字列だけを持つ。
     #[cfg(feature = "e2e")]
     if stand_in::file().is_some() {
@@ -208,33 +215,55 @@ pub fn image(owner: HWND) -> windows::core::Result<Option<Image>> {
             windows::core::Error::from_thread()
         );
     }
+    let candidates: [(u32, &str, MakeImage); 3] = [
+        (png_format, "PNG", Image::Png),
+        (u32::from(CF_DIBV5.0), "CF_DIBV5", Image::Dib),
+        (u32::from(CF_DIB.0), "CF_DIB", Image::Dib),
+    ];
     let clipboard = OpenedClipboard::open(owner)?;
-    if png_format != 0
-        && let Some(bytes) = bytes(&clipboard, png_format)
-    {
-        return Ok(Some(Image::Png(bytes)));
-    }
-    for format in [CF_DIBV5, CF_DIB] {
-        if let Some(bytes) = bytes(&clipboard, u32::from(format.0)) {
-            return Ok(Some(Image::Dib(bytes)));
+    for (format, name, image) in candidates {
+        if format == 0 {
+            continue;
+        }
+        let Some(bytes) = bytes(&clipboard, format, name, max_bytes) else {
+            continue;
+        };
+        let image = image(bytes);
+        if accept(&image) {
+            tracing::debug!("pasting the clipboard image in {name}");
+            return Ok(Some(image));
         }
     }
     Ok(None)
 }
 
-/// 開いているクリップボード `_clipboard` の、形式 `format` の中身。なければ `None`。
-fn bytes(_clipboard: &OpenedClipboard, format: u32) -> Option<Vec<u8>> {
+/// 開いているクリップボード `_clipboard` の、形式 `format`（名前 `name`）の中身。ないとき、空のとき、
+/// `max_bytes` を超えるときは `None`。
+fn bytes(
+    _clipboard: &OpenedClipboard,
+    format: u32,
+    name: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     // SAFETY: クリップボードは開いている。返るハンドルはクリップボードが持ち、閉じるまで有効。
     let handle = unsafe { GetClipboardData(format) }.ok()?;
     let memory = HGLOBAL(handle.0);
+    // SAFETY: memory はクリップボードの中身の領域。大きさを読むだけ。
+    let size = unsafe { GlobalSize(memory) };
+    if size == 0 {
+        return None;
+    }
+    if size > max_bytes {
+        tracing::warn!("the clipboard {name} is {size} bytes, over {max_bytes} bytes");
+        return None;
+    }
     // SAFETY: memory はクリップボードの中身の領域。
     let locked = unsafe { GlobalLock(memory) };
     if locked.is_null() {
         return None;
     }
-    // SAFETY: Lock できたので、GlobalSize バイトを読める。読み終えたら Unlock する。
+    // SAFETY: Lock できたので、size バイトを読める。読み終えたら Unlock する。
     let bytes = unsafe {
-        let size = GlobalSize(memory);
         let bytes = std::slice::from_raw_parts(locked.cast::<u8>(), size).to_vec();
         _ = GlobalUnlock(memory);
         bytes

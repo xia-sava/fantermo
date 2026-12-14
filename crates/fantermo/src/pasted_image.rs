@@ -2,18 +2,22 @@
 //!
 //! Claude Code などのアプリは、貼り付けられた画像のファイルのパスを添付として扱う。画像を一時フォルダの
 //! `fantermo\paste\` に PNG で保存し、そのパスをタブの接続方式に合わせた形で貼り付ける。保存したファイルは、
-//! 起動したときに別のスレッドで、更新から 24 時間を過ぎたものを消す。
+//! 新しいプロセスとして起動したときに別のスレッドで、更新から 24 時間を過ぎたものを消す。
 
 use std::{
     fmt,
     fs::OpenOptions,
     io::{self, Cursor, Write},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use fantermo_core::config::{BackendKind, wsl_path};
-use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB};
+use windows::Win32::{
+    Graphics::Gdi::{BI_BITFIELDS, BI_RGB},
+    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+};
 
 use crate::{
     clipboard::Image,
@@ -47,8 +51,11 @@ const HEADER_SIZE_WITH_COLOR_MASKS: usize = 52;
 /// アルファのマスクも持つヘッダー（`BITMAPV3INFOHEADER` 以降）のバイト数。
 const HEADER_SIZE_WITH_ALPHA_MASK: usize = 56;
 
+/// マスク一つのバイト数。
+const MASK_BYTES: usize = 4;
+
 /// `BITMAPINFOHEADER` の `BI_BITFIELDS` で、ヘッダーのあとに続く赤・緑・青のマスクのバイト数。
-const TRAILING_MASKS_SIZE: usize = 12;
+const TRAILING_MASKS_SIZE: usize = 3 * MASK_BYTES;
 
 /// 色のテーブルの一つ分（`RGBQUAD`）のバイト数。
 const COLOR_TABLE_ENTRY_SIZE: usize = 4;
@@ -62,6 +69,14 @@ const RGBA_BYTES: usize = 4;
 
 /// 不透明のアルファ。
 const OPAQUE: u8 = u8::MAX;
+
+/// クリップボードから写す画像のバイト数の上限で、ヘッダーと色のテーブルのための余裕。
+const CLIPBOARD_BYTES_MARGIN: usize = 1024 * 1024;
+
+/// クリップボードから写す画像のバイト数の上限。大きさの上限の画像の 32 ビットのピクセルに、ヘッダーなどの
+/// 余裕を足したもの。超えるものは写さずに断る。
+pub const MAX_CLIPBOARD_BYTES: usize =
+    MAX_SOURCE_PIXELS as usize * (BITS_32 / 8) as usize + CLIPBOARD_BYTES_MARGIN;
 
 /// 画像を PNG にできなかったわけ。
 #[derive(Debug)]
@@ -94,6 +109,15 @@ impl fmt::Display for ImageError {
 }
 
 impl std::error::Error for ImageError {}
+
+/// クリップボードの画像 `image` を PNG にできるか（壊れていない、扱える形式で、大きさが上限を超えない）を、
+/// ヘッダーだけを読んで調べる。
+pub fn check(image: &Image) -> Result<(), ImageError> {
+    match image {
+        Image::Png(bytes) => check_png(bytes),
+        Image::Dib(bytes) => read_dib_layout(bytes).map(drop),
+    }
+}
 
 /// クリップボードの画像 `image` の PNG のバイト列。PNG ならそのまま、DIB なら PNG にする。
 pub fn to_png(image: Image) -> Result<Vec<u8>, ImageError> {
@@ -165,8 +189,26 @@ struct DibLayout {
     bit_count: u16,
     /// `BI_BITFIELDS` のマスク。`BI_RGB` なら `None`。
     masks: Option<Masks>,
-    /// ピクセルの始まりの位置。
+    /// 1 行のバイト数（4 バイトの境界に揃える）。
+    stride: usize,
+    /// ピクセルの始まりの位置。ピクセルが最後まであることは [`read_dib_layout`] が確認する。
     pixel_offset: usize,
+}
+
+impl Masks {
+    /// 赤・緑・青のマスクを、DIB に書く並び（リトルエンディアンで赤・緑・青）にしたもの。
+    fn color_bytes(self) -> [u8; TRAILING_MASKS_SIZE] {
+        let mut bytes = [0; TRAILING_MASKS_SIZE];
+        for (chunk, mask) in bytes
+            .as_chunks_mut::<MASK_BYTES>()
+            .0
+            .iter_mut()
+            .zip([self.red, self.green, self.blue])
+        {
+            *chunk = mask.to_le_bytes();
+        }
+        bytes
+    }
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -187,7 +229,15 @@ fn i32_at(bytes: &[u8], offset: usize) -> Option<i32> {
     ))
 }
 
-/// DIB のヘッダーを読む。24 か 32 ビットの `BI_RGB` と、32 ビットの `BI_BITFIELDS` だけを扱う。
+/// DIB のヘッダーを読み、ピクセルが最後まであるかを確認する。24 か 32 ビットの `BI_RGB` と、32 ビットの
+/// `BI_BITFIELDS` だけを扱う。
+///
+/// `BI_BITFIELDS` では、マスクのあとにもう一度同じ赤・緑・青のマスクが続くことがある。Windows が `CF_BITMAP` や
+/// `CF_DIB` から作った `CF_DIBV5` は、ヘッダーの中にマスクを持ちながら、ヘッダーのあとにも 12 バイトのマスクを
+/// 置き、ピクセルはその後ろから始まる。その `CF_DIBV5` から作った `CF_DIB` は、ヘッダーのあとにマスクを 2 回
+/// 並べ、ピクセルの末尾の 12 バイトが欠ける。どちらも、続く 12 バイトがマスクと同じならマスクとして読み飛ばす。
+/// ヘッダーの中にマスクを持つ DIB は、読み飛ばしてもピクセルが最後まであるときだけ飛ばす（最初のピクセルが
+/// マスクと同じ並びのこともある）。ヘッダーのあとにマスクを持つ DIB は常に飛ばし、欠けたものは長さで断る。
 fn read_dib_layout(dib: &[u8]) -> Result<DibLayout, ImageError> {
     const SHORT_HEADER: ImageError = ImageError::Malformed("the header is short");
     let header_size = u32_at(dib, 0).ok_or(SHORT_HEADER)? as usize;
@@ -241,16 +291,42 @@ fn read_dib_layout(dib: &[u8]) -> Result<DibLayout, ImageError> {
     if exceeds_source_pixel_limit(width, height) {
         return Err(ImageError::TooLarge { width, height });
     }
-    let pixel_offset = (colors_used as usize)
+    // 上限を超えないので、どれもあふれない。
+    let stride = (width as usize * usize::from(bit_count / 8)).next_multiple_of(4);
+    let pixel_bytes = stride * height as usize;
+    let color_table = (colors_used as usize)
         .checked_mul(COLOR_TABLE_ENTRY_SIZE)
-        .and_then(|table| table.checked_add(header_size + trailing_masks))
         .ok_or(ImageError::Malformed("the color table is too large"))?;
+
+    let mut masks_end = header_size + trailing_masks;
+    if let Some(masks) = masks
+        && dib.get(masks_end..masks_end + TRAILING_MASKS_SIZE) == Some(&masks.color_bytes())
+    {
+        let in_header = trailing_masks == 0;
+        let fits = masks_end
+            .checked_add(TRAILING_MASKS_SIZE + pixel_bytes)
+            .and_then(|end| end.checked_add(color_table))
+            .is_some_and(|end| end <= dib.len());
+        if !in_header || fits {
+            masks_end += TRAILING_MASKS_SIZE;
+        }
+    }
+    let pixel_offset = masks_end
+        .checked_add(color_table)
+        .ok_or(ImageError::Malformed("the color table is too large"))?;
+    let has_all_pixels = pixel_offset
+        .checked_add(pixel_bytes)
+        .is_some_and(|end| end <= dib.len());
+    if !has_all_pixels {
+        return Err(ImageError::Malformed("the pixels are short"));
+    }
     Ok(DibLayout {
         width,
         height,
         top_down,
         bit_count,
         masks,
+        stride,
         pixel_offset,
     })
 }
@@ -274,15 +350,8 @@ fn dib_to_rgba(dib: &[u8]) -> Result<Rgba, ImageError> {
     let width = layout.width as usize;
     let height = layout.height as usize;
     let bytes_per_pixel = usize::from(layout.bit_count / 8);
-    // 行は 4 バイトの境界に揃えてある。
-    let stride = width
-        .checked_mul(bytes_per_pixel)
-        .map(|row| row.next_multiple_of(4))
-        .ok_or(ImageError::Malformed("the row is too long"))?;
-    let source = stride
-        .checked_mul(height)
-        .and_then(|size| dib.get(layout.pixel_offset..)?.get(..size))
-        .ok_or(ImageError::Malformed("the pixels are short"))?;
+    let stride = layout.stride;
+    let source = &dib[layout.pixel_offset..][..stride * height];
     let has_alpha = match layout.masks {
         None => layout.bit_count == BITS_32,
         Some(masks) => masks.alpha != 0,
@@ -354,10 +423,42 @@ pub fn save(png: &[u8]) -> io::Result<PathBuf> {
     save_in(&folder(), png)
 }
 
+/// 保存したファイルの名前の形（`pasted-image-` で始まり `.png` で終わる）か。片づけはこの形のファイルだけを
+/// 消す。
+fn is_pasted_image_name(name: &str) -> bool {
+    name.strip_prefix(FILE_PREFIX)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_suffix(FILE_EXTENSION))
+        .and_then(|rest| rest.strip_suffix('.'))
+        .is_some_and(|middle| !middle.is_empty())
+}
+
+/// 保存先のフォルダ `folder` とその親（`fantermo`）が、再解析ポイント（シンボリックリンクやジャンクション）では
+/// ないことを確認する。ほかのプロセスが一時フォルダに仕込んだリンクをたどって、別の場所に書いたり別の場所の
+/// ファイルを消したりしないため。まだないフォルダは問わない。
+fn ensure_no_reparse_point(folder: &Path) -> io::Result<()> {
+    for path in [folder.parent(), Some(folder)].into_iter().flatten() {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(io::Error::other(format!(
+                "{} is a symbolic link or a junction",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// PNG のバイト列 `png` をフォルダ `folder` に新しいファイルとして書き、そのパスを返す。すでにあるファイルは
-/// 上書きせず、名前を変えて作る。
+/// 上書きせず、名前を変えて作る。フォルダかその親が再解析ポイントなら書かない。
 fn save_in(folder: &Path, png: &[u8]) -> io::Result<PathBuf> {
+    ensure_no_reparse_point(folder)?;
     std::fs::create_dir_all(folder)?;
+    ensure_no_reparse_point(folder)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());
@@ -445,9 +546,14 @@ pub fn remove_old_files_in_background() {
     }
 }
 
-/// フォルダ `folder` の直下の通常のファイルのうち、いま（`now`）から見て古いものを消す。サブフォルダには
-/// 入らない。消せなければ警告を残す。
+/// フォルダ `folder` の直下の、保存したファイルの名前の形の通常のファイルのうち、いま（`now`）から見て古い
+/// ものを消す。サブフォルダには入らない。フォルダかその親が再解析ポイントなら何もしない。消せなければ警告を
+/// 残す。
 fn remove_old_files(folder: &Path, now: SystemTime) {
+    if let Err(e) = ensure_no_reparse_point(folder) {
+        tracing::warn!("not removing old pasted images: {e}");
+        return;
+    }
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         // 一度も貼っていなければフォルダはない。
@@ -466,7 +572,9 @@ fn remove_old_files(folder: &Path, now: SystemTime) {
             }
         };
         let path = entry.path();
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        let is_pasted_image = entry.file_name().to_str().is_some_and(is_pasted_image_name);
+        // 種類はリンクをたどらずに見るので、シンボリックリンクは通常のファイルにならない。
+        if !is_pasted_image || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         let modified = match entry.metadata().and_then(|metadata| metadata.modified()) {
@@ -481,6 +589,8 @@ fn remove_old_files(folder: &Path, now: SystemTime) {
         }
         match std::fs::remove_file(&path) {
             Ok(()) => tracing::debug!("removed an old pasted image {}", path.display()),
+            // 同時に起動したほかの fantermo が先に消した。
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!("failed to remove {}: {e}", path.display()),
         }
     }
@@ -620,6 +730,103 @@ mod tests {
             &[10, 20, 30, 40],
         );
         assert_eq!(dib_to_rgba(&v5).unwrap().pixels, [30, 20, 10, 40]);
+    }
+
+    /// 赤・緑・青のマスク（BGRX の並び）を DIB に書く形にしたもの。
+    fn bgrx_mask_bytes() -> Vec<u8> {
+        BGRA_MASKS[..3]
+            .iter()
+            .flat_map(|mask| mask.to_le_bytes())
+            .collect()
+    }
+
+    /// 4×2 の 32 ビットのピクセル（下の行が 0x11 から 0x20、上の行が 0x01 から 0x10）。
+    fn four_by_two_pixels() -> Vec<u8> {
+        (0x11u8..=0x20).chain(0x01..=0x10).collect()
+    }
+
+    /// [`four_by_two_pixels`] をアルファなしで読んだ RGBA。
+    const FOUR_BY_TWO_RGBA: [u8; 32] = [
+        0x03, 0x02, 0x01, 0xff, 0x07, 0x06, 0x05, 0xff, 0x0b, 0x0a, 0x09, 0xff, 0x0f, 0x0e, 0x0d,
+        0xff, //
+        0x13, 0x12, 0x11, 0xff, 0x17, 0x16, 0x15, 0xff, 0x1b, 0x1a, 0x19, 0xff, 0x1f, 0x1e, 0x1d,
+        0xff,
+    ];
+
+    #[test]
+    fn a_v5_dib_made_by_windows_has_the_masks_again_after_the_header() {
+        // CF_BITMAP だけを置いたときに Windows が作る CF_DIBV5 の形（Windows 11 で読んだもの）。ヘッダーの
+        // 中のマスクのアルファは 0 で、ヘッダーのあとに赤・緑・青のマスクが続く。
+        let [red, green, blue, _] = BGRA_MASKS;
+        let v5 = dib(
+            V5_HEADER_SIZE,
+            (4, 2),
+            32,
+            BI_BITFIELDS.0,
+            Some([red, green, blue, 0]),
+            &bgrx_mask_bytes(),
+            &four_by_two_pixels(),
+        );
+        assert_eq!(v5.len(), 168);
+        assert_eq!(dib_to_rgba(&v5).unwrap().pixels, FOUR_BY_TWO_RGBA);
+    }
+
+    #[test]
+    fn a_v5_dib_whose_first_pixels_look_like_the_masks_is_read_as_is() {
+        // マスクを後ろに持たない本物の CF_DIBV5 で、下の行の頭の 3 ピクセルがマスクと同じ並び（赤・緑・青）。
+        let mut pixels = bgrx_mask_bytes();
+        pixels.extend_from_slice(&[1, 2, 3, 0]);
+        let [red, green, blue, _] = BGRA_MASKS;
+        let v5 = dib(
+            V5_HEADER_SIZE,
+            (4, 1),
+            32,
+            BI_BITFIELDS.0,
+            Some([red, green, blue, 0]),
+            &[],
+            &pixels,
+        );
+        assert_eq!(
+            dib_to_rgba(&v5).unwrap().pixels,
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 3, 2, 1, 255]
+        );
+    }
+
+    #[test]
+    fn a_dib_made_by_windows_from_its_v5_is_refused_for_its_short_pixels() {
+        // Windows が作った CF_DIBV5 のあとに CF_DIB を読むと、マスクが 2 回並び、ピクセルの末尾の
+        // 12 バイトが欠ける（Windows 11 で読んだもの）。
+        let mut trailing = bgrx_mask_bytes();
+        trailing.extend(bgrx_mask_bytes());
+        let pixels = four_by_two_pixels();
+        let broken = dib(
+            40,
+            (4, 2),
+            32,
+            BI_BITFIELDS.0,
+            None,
+            &trailing,
+            &pixels[..pixels.len() - TRAILING_MASKS_SIZE],
+        );
+        assert_eq!(broken.len(), 84);
+        assert!(matches!(
+            dib_to_rgba(&broken),
+            Err(ImageError::Malformed("the pixels are short"))
+        ));
+        assert!(check(&Image::Dib(broken)).is_err());
+
+        // 作られる前の、マスクが 1 回の CF_DIB は読める。
+        let whole = dib(
+            40,
+            (4, 2),
+            32,
+            BI_BITFIELDS.0,
+            None,
+            &bgrx_mask_bytes(),
+            &pixels,
+        );
+        assert_eq!(dib_to_rgba(&whole).unwrap().pixels, FOUR_BY_TWO_RGBA);
+        assert!(check(&Image::Dib(whole)).is_ok());
     }
 
     #[test]
@@ -835,28 +1042,96 @@ mod tests {
     }
 
     #[test]
-    fn only_old_files_directly_in_the_folder_are_removed() {
+    fn only_saved_file_names_are_pasted_images() {
+        assert!(is_pasted_image_name("pasted-image-5-7.png"));
+        assert!(is_pasted_image_name("pasted-image-5-7-2.png"));
+        assert!(is_pasted_image_name(&file_name(1, 2, 3)));
+        assert!(!is_pasted_image_name("pasted-image-.png"));
+        assert!(!is_pasted_image_name("pasted-image.png"));
+        assert!(!is_pasted_image_name("pasted-image-5-7.png.txt"));
+        assert!(!is_pasted_image_name("pasted-image-5-7.jpg"));
+        assert!(!is_pasted_image_name("old.png"));
+        assert!(!is_pasted_image_name("notes.txt"));
+    }
+
+    /// 古い時刻にした、中身が `x` のファイルを作る。
+    fn write_old_file(path: &Path, now: SystemTime) {
+        std::fs::write(path, b"x").unwrap();
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(now - MAX_AGE - Duration::from_secs(60))
+            .unwrap();
+    }
+
+    #[test]
+    fn only_old_pasted_images_directly_in_the_folder_are_removed() {
         let dir = scratch_dir("remove");
         let sub = dir.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         let now = SystemTime::now();
-        let old_time = now - MAX_AGE - Duration::from_secs(60);
-        let old = dir.join("old.png");
-        let fresh = dir.join("fresh.png");
-        let old_in_sub = sub.join("old.png");
-        for path in [&old, &fresh, &old_in_sub] {
-            std::fs::write(path, b"x").unwrap();
+        let old = dir.join("pasted-image-1-2.png");
+        let fresh = dir.join("pasted-image-3-4.png");
+        let old_other = dir.join("notes.txt");
+        let old_in_sub = sub.join("pasted-image-1-2.png");
+        for path in [&old, &old_other, &old_in_sub] {
+            write_old_file(path, now);
         }
-        for path in [&old, &old_in_sub] {
-            let file = OpenOptions::new().write(true).open(path).unwrap();
-            file.set_modified(old_time).unwrap();
-        }
+        std::fs::write(&fresh, b"x").unwrap();
         remove_old_files(&dir, now);
         assert!(!old.exists());
         assert!(fresh.exists());
+        assert!(old_other.exists());
         assert!(old_in_sub.exists());
         std::fs::remove_dir_all(&dir).unwrap();
         // フォルダがなければ何もしない。
         remove_old_files(&dir, now);
+    }
+
+    /// `target` を指すジャンクション `link` を作る（管理者の権限は要らない）。
+    fn make_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink /J: {output:?}");
+    }
+
+    #[test]
+    fn junctions_to_the_folder_or_its_parent_are_not_followed() {
+        let dir = scratch_dir("junction");
+        let now = SystemTime::now();
+        // 保存先のフォルダそのものがジャンクション。
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let old = victim.join("pasted-image-1-2.png");
+        write_old_file(&old, now);
+        let parent = dir.join("fantermo");
+        std::fs::create_dir_all(&parent).unwrap();
+        let paste = parent.join("paste");
+        make_junction(&paste, &victim);
+        remove_old_files(&paste, now);
+        assert!(old.exists());
+        assert!(save_in(&paste, b"x").is_err());
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 1);
+        std::fs::remove_dir(&paste).unwrap();
+
+        // 親（`fantermo`）がジャンクション。
+        let elsewhere = dir.join("elsewhere");
+        let old_elsewhere = elsewhere.join("paste").join("pasted-image-1-2.png");
+        std::fs::create_dir_all(old_elsewhere.parent().unwrap()).unwrap();
+        write_old_file(&old_elsewhere, now);
+        let linked_parent = dir.join("linked");
+        make_junction(&linked_parent, &elsewhere);
+        remove_old_files(&linked_parent.join("paste"), now);
+        assert!(old_elsewhere.exists());
+        assert!(save_in(&linked_parent.join("paste"), b"x").is_err());
+        std::fs::remove_dir(&linked_parent).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

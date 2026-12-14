@@ -35,9 +35,16 @@ impl App {
     }
 
     /// クリップボードの画像を PNG のファイルに保存し、そのパスを表示しているタブの接続方式に合わせた形で
-    /// 貼り付ける。画像がないとき、扱えない画像のときは何もしない。
+    /// 貼り付ける。画像の形式が複数あれば、扱えるものを順に探す。扱える画像がなければ何もしない。
     fn paste_clipboard_image(&mut self) -> Option<Deferred> {
-        let image = match clipboard::image(self.hwnd) {
+        let accept = |image: &clipboard::Image| match pasted_image::check(image) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("cannot paste an image on the clipboard: {e}");
+                false
+            }
+        };
+        let image = match clipboard::image(self.hwnd, pasted_image::MAX_CLIPBOARD_BYTES, accept) {
             Ok(Some(image)) => image,
             Ok(None) => return None,
             Err(e) => {
@@ -66,6 +73,9 @@ impl App {
                 path.display(),
                 backend.name()
             );
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!("failed to remove {}: {e}", path.display());
+            }
             return None;
         };
         tracing::debug!("pasting the clipboard image saved as {}", path.display());
