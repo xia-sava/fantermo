@@ -101,7 +101,7 @@ fantermo は普通の Win32 アプリで，`cygwin1.dll` を読み込みませ�
 | `paint` | セルの格子によらずピクセルの位置で描くもの（`Paint`）．タブバーとスクロールバーが使う |
 | `tab_bar`・`scroll_bar` | 並べ方，当たり判定，色（`Palette`），描くものの組み立て．ウィンドウと描画に依存しない関数にしてある．`tab_bar` は寸法とタイトルの省略を `tab_bar.rs`，並べ方と当たり判定を `tab_bar/layout.rs`，色と描くものの組み立てを `tab_bar/paints.rs` に置く |
 | `tab_icon`・`tab_icon/` | タブのタイトルの左のアイコン．`tab_icon.rs` がプロファイルからアイコンを決め，`tab_icon/draw.rs` の `Generator` がピクセルを作る（画像を読み，読めなければ絵と頭文字を描く．Direct3D のデバイスを使わない）．開いているタブのピクセルは `Pixels` に持ち，`App::update_tab_icons` がタブを開いたとき・閉じたとき，DPI か UI のフォントの書体が変わったときに揃える．管理者のウィンドウでは，作ったピクセルに盾を重ねてから `Pixels` に入れる（`Generator::overlay_shield`）．`jump_list` のスレッドも自分の `Generator` を作って，ジャンプリストの項目のアイコンを描く |
-| `image_decoder` | 画像のファイルと実行ファイルのアイコンと Windows のストックアイコンを WIC で読む（背景画像，タブのアイコン，管理者の印の盾）．読んだ画像 `Decoded` とその重ね合わせ，Direct3D 11 のテクスチャの一辺の上限．アイコンのコマの選び方と正方形への収め方，盾の大きさと置き場所（`overlay_shield`） |
+| `image_decoder` | 画像のファイルと実行ファイルのアイコンと Windows のストックアイコンを WIC で読む（背景画像，タブのアイコン，管理者の印の盾）．読んだ画像 `Decoded` とその重ね合わせ，Direct3D 11 のテクスチャの一辺の上限，画像の大きさ（幅 × 高さ）の上限 `MAX_SOURCE_PIXELS`（`pasted_image` も使う）．アイコンのコマの選び方と正方形への収め方，盾の大きさと置き場所（`overlay_shield`） |
 | `background`・`image_cache` | 背景画像の候補を実際のファイルシステムから探す（`DiskFiles`）．端末の中の画像のテクスチャの入れ物 |
 | `context_menu` | コンテキストメニュー，≡ のメニュー，プロファイルの一覧（`MenuCommand`，`Menu`） |
 | `gdi_image` | 読んだ画像 `Decoded` から GDI のビットマップとアイコンを作る．`context_menu` と `app_icon` が使う |
@@ -111,7 +111,8 @@ fantermo は普通の Win32 アプリで，`cygwin1.dll` を読み込みませ�
 | `modal` | 自分で作ったダイアログを開いている間のメッセージのループ |
 | `dialog` | 自分で作るダイアログ（設定ダイアログ，入力欄のダイアログ，キーを読み取るダイアログ）に共通の処理．クラスの登録，状態の結び付け（`attach_state`・`state_of`・`on_destroy`），96 DPI の寸法の拡大（`scale`），置き場所，フォント（`OwnedFont`）．メッセージボックスを開く `message_box` も置く |
 | `notice`・`clipboard_prompt` | 警告のメッセージボックス（話題 `Topic` ごとに一つ）．クリップボードの読み取りの確認 |
-| `clipboard`・`link_opener`・`file_dialog`・`known_folder` | Windows のクリップボード，リンクと設定ファイルを開く処理，ファイルを選ぶダイアログ，既知のフォルダ |
+| `clipboard`・`link_opener`・`file_dialog`・`known_folder` | Windows のクリップボード（文字列と，貼り付けに使う画像の `PNG`・`CF_DIBV5`・`CF_DIB`），リンクと設定ファイルを開く処理，ファイルを選ぶダイアログ，既知のフォルダ |
+| `pasted_image` | 貼り付けで文字列がなく画像があるときの処理．クリップボードの画像を PNG にする（DIB の変換も），一時フォルダの `fantermo\paste\` に保存する，接続方式ごとに貼るパスの形と引用符を決める（`shell_text`），起動したときに古いファイルを消す |
 | `update`・`update/` | 更新の確認と適用（3 節の「更新の確認と適用」） |
 | `fnv` | FNV-1a のハッシュ（32 ビットと 64 ビット）．実行のたびにも Rust のバージョンでも変わらない値が要るところ（タブのアイコンの色，ジャンプリストのアイコンのファイルとフォルダの名前）が使う |
 | `version`・`app_icon`・`logging`・`dump` | バージョンとコミット，アイコン（管理者のときは盾を重ねる），ログの出し先，`FANTERMO_DUMP` での画面の書き出し |
@@ -133,7 +134,7 @@ fantermo は普通の Win32 アプリで，`cygwin1.dll` を読み込みませ�
 | `window/mouse.rs` | マウスのボタンと動きとホイール，選択，リンク，アプリへの報告 |
 | `window/scroll_bar.rs`・`window/tab_bar.rs` | スクロールバーとタブバーの操作と，描くものの組み立て |
 | `window/menu.rs` | メニューを出す要求と，選ばれた項目の働き（`run_menu_command`） |
-| `window/clipboard.rs` | 貼り付けとコピーと選択，アプリからのクリップボードの読み書きの依頼と読み取りの確認 |
+| `window/clipboard.rs` | 貼り付け（文字列がなければ画像のパス）とコピーと選択，アプリからのクリップボードの読み書きの依頼と読み取りの確認 |
 | `window/settings.rs` | 設定（`reload_config`，`apply_config`，`settings_request`），ジャンプリストの作り直しの依頼（`rebuild_jump_list`），設定ダイアログ（`edit_settings`，`SettingsHost`） |
 | `window/render.rs` | 描画（`render_to`，`on_device_lost`，`on_device_removed_message`，`recreate_renderer`），背景画像の選び方，点滅と画像のアニメーションのタイマー |
 | `window/update.rs` | 「fantermo について」（`show_about`）と更新の続き（`continue_update`） |
@@ -152,9 +153,10 @@ fantermo は普通の Win32 アプリで，`cygwin1.dll` を読み込みませ�
 1. `main` がログを初期化し（`logging`），コマンドラインを読み（`command_line::Options::of_process`），DPI の対応を Per-Monitor V2 にし，COM を初期化します（WIC，ファイルを選ぶダイアログ，`ShellExecuteExW` に使う）．
 2. `--elevate` があり，管理者として動いていなければ（`elevate::this_process`），`elevate::launch` で管理者の権限の fantermo を起動して終わります．動いているウィンドウへ渡す前に判断します．
 3. `--new-window` がなければ `instance::forward` で動いているウィンドウへ渡します．渡せたらそこで終わります．渡さない条件（応答しない，管理者かどうかが違う，実行ファイルか設定ファイルが違う）は `instance` の先頭のコメントにあります．
-4. `config_file::load` が設定ファイルを読みます．なければ `TEMPLATE` で作ります．古い書き方は `config::migrate` で読み替えて書き戻します．`window_state::load` が `state.toml` を読みます．場所は環境変数 `FANTERMO_CONFIG`・`FANTERMO_STATE` で差し替えられます（テストはこれを使います）．
-5. `window::run` がシステムの DPI でフォントを測ってウィンドウを作り，覚えていた位置と大きさを見せる前に戻します（`window_state::restore_hidden`）．`App::new` が UI のフォントを決め，最初の端末（`Session::spawn`）を開き，設定ファイルの監視を始めます．`App` を作ったあと，`window::run` が `App::rebuild_jump_list` でタスクバーのジャンプリストの作り直しを専用のスレッドに頼みます（`jump_list::rebuild`．作り直さない条件は design.md 2 節の「タスクバーのジャンプリスト」）．項目のアイコンの頭文字を UI のフォントの書体で描くので，UI のフォントが決まってから頼みます．
-6. ウィンドウのモニターの DPI がシステムの DPI と違えば，DPI の変更と同じ処理で作り直します．そのあと `ShowWindow` し，設定ファイルの警告とコマンドラインの誤りを見せてから，メッセージループに入ります．
+4. `pasted_image::remove_old_files_in_background` が，貼り付けた画像の古いファイルを別のスレッドで消し始めます（design.md 3 節の「貼り付け」）．
+5. `config_file::load` が設定ファイルを読みます．なければ `TEMPLATE` で作ります．古い書き方は `config::migrate` で読み替えて書き戻します．`window_state::load` が `state.toml` を読みます．場所は環境変数 `FANTERMO_CONFIG`・`FANTERMO_STATE` で差し替えられます（テストはこれを使います）．
+6. `window::run` がシステムの DPI でフォントを測ってウィンドウを作り，覚えていた位置と大きさを見せる前に戻します（`window_state::restore_hidden`）．`App::new` が UI のフォントを決め，最初の端末（`Session::spawn`）を開き，設定ファイルの監視を始めます．`App` を作ったあと，`window::run` が `App::rebuild_jump_list` でタスクバーのジャンプリストの作り直しを専用のスレッドに頼みます（`jump_list::rebuild`．作り直さない条件は design.md 2 節の「タスクバーのジャンプリスト」）．項目のアイコンの頭文字を UI のフォントの書体で描くので，UI のフォントが決まってから頼みます．
+7. ウィンドウのモニターの DPI がシステムの DPI と違えば，DPI の変更と同じ処理で作り直します．そのあと `ShowWindow` し，設定ファイルの警告とコマンドラインの誤りを見せてから，メッセージループに入ります．
 
 最初の端末で何を起動するかは `startup_for` が決めます（名前の合うプロファイル，コマンドライン，既定のプロファイルの順）．
 

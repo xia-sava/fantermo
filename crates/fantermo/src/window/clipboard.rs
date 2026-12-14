@@ -14,21 +14,61 @@ use super::{
 use crate::{
     clipboard,
     clipboard_prompt::{self, Choice},
+    pasted_image,
     session::SessionId,
 };
 
 impl App {
-    /// クリップボードの文字列を貼り付ける。設定の `paste.confirm` と `paste.confirm_size` に従って確認が
-    /// 要るときは、編集のダイアログを開くよう返す。
+    /// クリップボードの文字列を貼り付ける。文字列がなく画像があれば、画像を PNG のファイルに保存して、その
+    /// パスを貼り付ける。設定の `paste.confirm` と `paste.confirm_size` に従って確認が要るときは、編集の
+    /// ダイアログを開くよう返す。
     pub(super) fn paste_clipboard(&mut self) -> Option<Deferred> {
         let text = match clipboard::text(self.hwnd) {
             Ok(Some(text)) => vt::normalize_paste(&text).into_owned(),
-            Ok(None) => return None,
+            Ok(None) => return self.paste_clipboard_image(),
             Err(e) => {
                 tracing::warn!("failed to read the clipboard: {e}");
                 return None;
             }
         };
+        self.paste_text(text)
+    }
+
+    /// クリップボードの画像を PNG のファイルに保存し、そのパスを表示しているタブの接続方式に合わせた形で
+    /// 貼り付ける。画像がないとき、扱えない画像のときは何もしない。
+    fn paste_clipboard_image(&mut self) -> Option<Deferred> {
+        let image = match clipboard::image(self.hwnd) {
+            Ok(Some(image)) => image,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!("failed to read an image from the clipboard: {e}");
+                return None;
+            }
+        };
+        let png = match pasted_image::to_png(image) {
+            Ok(png) => png,
+            Err(e) => {
+                tracing::warn!("cannot paste the clipboard image: {e}");
+                return None;
+            }
+        };
+        let path = match pasted_image::save(&png) {
+            Ok(path) => path,
+            Err(e) => {
+                tracing::warn!("failed to save the clipboard image: {e}");
+                return None;
+            }
+        };
+        let backend = self.session().backend_kind;
+        let Some(text) = pasted_image::shell_text(&path, backend) else {
+            tracing::warn!(
+                "cannot paste the path {} to a {} tab",
+                path.display(),
+                backend.name()
+            );
+            return None;
+        };
+        tracing::debug!("pasting the clipboard image saved as {}", path.display());
         self.paste_text(text)
     }
 

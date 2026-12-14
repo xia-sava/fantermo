@@ -39,11 +39,12 @@ const BYTES_PER_PIXEL: u32 = 4;
 /// タブのアイコンの画像で、大きさを見るコマの数の上限。
 const MAX_ICON_FRAMES: u32 = 32;
 
-/// 画像の元の大きさ（幅 × 高さ）の上限。展開する前に比べて、超える画像は読まない。
-const MAX_SOURCE_PIXELS: u64 = 100_000_000;
+/// 画像の元の大きさ（幅 × 高さ）の上限。展開する前に比べて、超える画像は読まない。クリップボードから
+/// 貼り付ける画像にも使う（`pasted_image`）。
+pub const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 
 /// 元の大きさが幅 `width`、高さ `height` の画像が、[`MAX_SOURCE_PIXELS`] を超えるか。
-fn exceeds_source_pixel_limit(width: u32, height: u32) -> bool {
+pub fn exceeds_source_pixel_limit(width: u32, height: u32) -> bool {
     u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS
 }
 

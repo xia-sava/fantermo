@@ -1,16 +1,20 @@
-//! Windows のクリップボードの文字列。
+//! Windows のクリップボードの文字列と画像。
 
 use std::time::Duration;
 
-use windows::Win32::{
-    Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
-    System::{
-        DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+use windows::{
+    Win32::{
+        Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
+        System::{
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
+            },
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+            Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT},
         },
-        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::CF_UNICODETEXT,
     },
+    core::w,
 };
 
 /// クリップボードを開くのを、合わせて何回まで試すか（最初の 1 回を含む）。ほかのアプリが
@@ -177,6 +181,65 @@ pub fn text(owner: HWND) -> windows::core::Result<Option<String>> {
         text
     };
     Ok(Some(text))
+}
+
+/// クリップボードの画像。
+#[derive(Debug)]
+pub enum Image {
+    /// 登録された `PNG` の形式の中身。
+    Png(Vec<u8>),
+    /// `CF_DIBV5` か `CF_DIB` の中身（`BITMAPINFOHEADER` 以降のヘッダー、色のテーブル、ピクセル）。
+    Dib(Vec<u8>),
+}
+
+/// クリップボードの画像。`PNG` の形式があればそれを、なければ `CF_DIBV5` か `CF_DIB` を読む。どれもなければ
+/// `None`。
+pub fn image(owner: HWND) -> windows::core::Result<Option<Image>> {
+    // e2e テストの代わりのファイルは文字列だけを持つ。
+    #[cfg(feature = "e2e")]
+    if stand_in::file().is_some() {
+        return Ok(None);
+    }
+    // SAFETY: 終端付きの定数の名前を渡すだけ。
+    let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    if png_format == 0 {
+        tracing::warn!(
+            "failed to register the PNG clipboard format: {}",
+            windows::core::Error::from_thread()
+        );
+    }
+    let clipboard = OpenedClipboard::open(owner)?;
+    if png_format != 0
+        && let Some(bytes) = bytes(&clipboard, png_format)
+    {
+        return Ok(Some(Image::Png(bytes)));
+    }
+    for format in [CF_DIBV5, CF_DIB] {
+        if let Some(bytes) = bytes(&clipboard, u32::from(format.0)) {
+            return Ok(Some(Image::Dib(bytes)));
+        }
+    }
+    Ok(None)
+}
+
+/// 開いているクリップボード `_clipboard` の、形式 `format` の中身。なければ `None`。
+fn bytes(_clipboard: &OpenedClipboard, format: u32) -> Option<Vec<u8>> {
+    // SAFETY: クリップボードは開いている。返るハンドルはクリップボードが持ち、閉じるまで有効。
+    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    let memory = HGLOBAL(handle.0);
+    // SAFETY: memory はクリップボードの中身の領域。
+    let locked = unsafe { GlobalLock(memory) };
+    if locked.is_null() {
+        return None;
+    }
+    // SAFETY: Lock できたので、GlobalSize バイトを読める。読み終えたら Unlock する。
+    let bytes = unsafe {
+        let size = GlobalSize(memory);
+        let bytes = std::slice::from_raw_parts(locked.cast::<u8>(), size).to_vec();
+        _ = GlobalUnlock(memory);
+        bytes
+    };
+    Some(bytes)
 }
 
 fn free(memory: HGLOBAL) {

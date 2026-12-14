@@ -57,6 +57,7 @@ mod notice;
 mod output_budget;
 mod paint;
 mod paste_editor;
+mod pasted_image;
 mod pipeline;
 mod presentation;
 mod process;
@@ -112,6 +113,7 @@ fn main() {
     if !options.new_window && instance::forward(&options, config_path.as_deref()) {
         return;
     }
+    pasted_image::remove_old_files_in_background();
 
     let loaded = config_file::load(config_path.as_deref());
     let state_path = window_state::path();
